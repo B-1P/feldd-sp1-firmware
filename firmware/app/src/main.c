@@ -75,9 +75,15 @@ BUILD_ASSERT(DIAL_MAX_COUNT >= GESTURE_LAYER_COUNT,
 #include "clock_timer.h"
 #include "clock_router.h"
 #include "clockgen.h"
-#include "bt_probe.h"   /* Phase-A BT bring-up probe (dev-only, CONFIG_FELDD_BT_PROBE) */
-#include "bt_download.h" /* module-download state machine (dev-only, CONFIG_FELDD_BT_DOWNLOAD) */
-#include "bt_provision.h" /* Q5 SS probe + DS-write provisioning (dev/canary, CONFIG_FELDD_BT_PROVISION) */
+#ifdef CONFIG_FELDD_BT_PROBE
+#include "bt_probe.h"
+#endif
+#ifdef CONFIG_FELDD_BT_DOWNLOAD
+#include "bt_download.h"
+#endif
+#ifdef CONFIG_FELDD_BT_PROVISION
+#include "bt_provision.h"
+#endif
 
 /* Feature 4: PLAY is the shift/assignable control and •• is the Fn-modifier; the
  * behavior is now a RUNTIME branch on play_mode (librarian_play_mode()), not a
@@ -90,8 +96,7 @@ BUILD_ASSERT(DIAL_MAX_COUNT >= GESTURE_LAYER_COUNT,
  * owns the 8 default profiles and the persisted active index; the control loop
  * reads librarian_active() (a RAM hot copy) every tick. */
 
-/* Per-fader send-on-change state for fader_update (zero-init = un-initialized,
- * the first read seeds last_sent_raw and emits). */
+/* The first read after boot or rearming sets a silent baseline. */
 static fader_t g_fader[NUM_FADERS];
 
 /* STATEFUL button state (the on/off + run state the pure mapping engine
@@ -179,12 +184,9 @@ static void chord_flush_all(void);
  * its previous value until the physical fader CROSSES it, then resumes normal
  * snappy tracking - no value jump. The per-fader/per-layer memory lives in the
  * pure, host-tested layer_takeover.h (last_cc + valid, indexed [fader][layer]);
- * the valid flag gates the first-ever emit on a layer (seed). g_takeover_arm
- * defers the catch setup to the next fader read (which has a fresh position).
- * Profile switches DO jump (they re-arm + clear this), matching prior behavior. */
+ * An unseen layer starts at the physical position without transmitting it. */
 static takeover_t            g_takeover[NUM_FADERS];
 static struct layer_takeover g_layer_takeover;     /* v5: per-fader, per-LAYER pickup memory */
-static uint8_t               g_takeover_arm[NUM_FADERS];
 
 /* Keyboard-mode HELD-key state (Peter auto-repeat). Tracks which buttons are
  * physically down in Keyboard mode and the (mod,key) each latched at its press
@@ -207,14 +209,7 @@ static void kbd_send_held(void)
 #endif
 }
 
-/* Re-arm every fader's send-on-change state so the NEXT read re-emits its
- * current value even if the raw code has not moved. We call this whenever the
- * active profile changes (•• short-tap OR a host setactive/write/reset that
- * lands on a different slot): the new profile maps the same raw to a different
- * CC/range/curve, and without re-arming, fader_update's duplicate/jitter
- * suppression would keep the new mapping's values from ever reaching the
- * host/OP-XY until the user physically moved each fader. Clearing .initialized
- * forces the first post-switch read to seed + emit again. */
+/* Each fader takes a silent baseline on its next successful read. */
 static void faders_rearm(void)
 {
     for (int i = 0; i < NUM_FADERS; i++) {
@@ -274,7 +269,7 @@ static void enter_bootloader(void)
     chord_flush_all();
 
 #ifdef CONFIG_FELDD_BT_LINK
-    bt_link_suspend();  /* hold the module in reset before SYSTEM_OFF */
+    bt_link_bt_off();  /* quiesce the UART and hold reset before SYSTEM_OFF */
 #endif
 
     /* F6: SYSTEM_OFF on nRF52840 only wakes on a configured DETECT/sense, a
@@ -338,6 +333,9 @@ static void enter_bootloader(void)
  * enter_dfu(). */
 static void enter_dfu(void)
 {
+#ifdef CONFIG_FELDD_BT_LINK
+    bt_link_bt_off();
+#endif
     led_pin(SP1_TRACK_LED1, true);
     led_pin(SP1_TRACK_LED2, true);
     led_pin(SP1_TRACK_LED3, true);
@@ -683,8 +681,7 @@ int main(void)
      * SYSTEM_OFF, so this clamp survives a bare-charge session — the module never advertises while
      * the device is "off and charging". Gated on CONFIG_FELDD_BT_LINK; the probe/download builds
      * own P0.10 themselves and run before the gate. bt_link_init re-affirms this on the normal path. */
-    nrf_gpio_cfg_output(NRF_GPIO_PIN_MAP(0, 10));   /* module RST_N */
-    nrf_gpio_pin_clear(NRF_GPIO_PIN_MAP(0, 10));    /* HELD IN RESET = BT OFF */
+    bt_link_suspend();
 #endif
 
     charger_init();         /* enable battery charging ASAP so a low cell can't brown us out */
@@ -795,7 +792,7 @@ int main(void)
      * straight toward the ~5 s power-off and kill the boot. */
     int func_armed = 0;
 #ifdef CONFIG_FELDD_BT_LINK
-    bt_gesture_t bt_gest; bt_gesture_init(&bt_gest);
+    bt_gesture_t bt_gest = {0};
     int  bt_anim_pat       = BT_LED_NONE;  /* active momentary BT LED pattern */
     int  bt_anim_tick      = 0;
     int  bt_midi_ready_was = 0;            /* rising-edge latch for the CONNECTED double-flash */
@@ -852,7 +849,11 @@ int main(void)
     for (;;) {
         feed_wdt();
 #ifdef CONFIG_FELDD_BT_LINK
-        bt_link_poll();
+        int bt_event = bt_link_poll();
+        if (bt_event) {
+            bt_anim_pat = bt_event > 0 ? BT_LED_ON : BT_LED_UNAVAIL;
+            bt_anim_tick = 0;
+        }
 #ifdef CONFIG_FELDD_REMOTE_HID_TEST
         /* Remote HID bench test: once a host has subscribed (bit2 in g_status), emit a periodic
          * 'x' keystroke over BLE-HID so the HOGP delivery path can be verified with no buttons.
@@ -911,12 +912,8 @@ int main(void)
              * is one such consumed combo (idx-0 arm in the evt loop), so it likewise
              * voids the power-off — replacing the retired hand-rolled func_combo freeze. */
 #ifdef CONFIG_FELDD_BT_LINK
-            /* •• + play co-hold: freeze the power-off counter EVERY tick it is active.
-             * The evt-loop idx-0 arm resets `held` only at the PLAY edge, so a sustained
-             * hold (e.g. past the 2.4 s fill-to-confirm FORGET) would otherwise re-accumulate
-             * to 625 and power off. bt_gesture_active() (co_ticks>0) guarantees •• + play never
-             * powers off regardless of hold length. */
-            if (bt_gesture_active(&bt_gest)) {
+            /* Freeze power-off for the whole combo, not just the PLAY edge. */
+            if (bt_gest.active) {
                 held = 0;
             } else
 #endif
@@ -936,22 +933,13 @@ int main(void)
         }
         int func_down = (func_low && func_armed && held < 625);
 
-        /* If the active profile changed this tick (via the •• tap above OR a
-         * host setactive/write/reset serviced by config_cdc_poll()), re-arm
-         * every fader so the new profile's mapping re-emits at the faders'
-         * current physical positions on the next read — otherwise the unchanged
-         * raw codes would stay suppressed and the new CCs would never reach the
-         * host/OP-XY until each fader was physically moved. */
         uint8_t now_active = clock_active_slot();   /* mode-aware (0..15), catches a MODE flip */
         if (now_active != last_active) {
             chord_flush_all();   /* v7: release held chords on ANY profile change (dial/host/switch) */
             faders_rearm();
-            /* New profile = different CCs: drop soft-takeover memory so each bank
-             * re-seeds and emits immediately (the prior jump-on-switch behavior),
-             * not catch against another profile's stale values. */
+            /* A different profile must not pick up the old profile's targets. */
             for (int i = 0; i < NUM_FADERS; i++) {
                 g_takeover[i].pending = 0;
-                g_takeover_arm[i] = 0;
                 layer_takeover_clear_fader(&g_layer_takeover, i);
             }
             /* Clock: re-apply the newly-active profile's clock config. is_boot=false
@@ -1000,34 +988,10 @@ int main(void)
          * co-hold here and can't fire a spurious BT TOGGLE. func_down is func_low gated on
          * func_armed + held<625; during an active co-hold `held` is frozen to 0 (above), so
          * func_down tracks the physical •• hold for the whole gesture. */
-        int bt_ev = bt_gesture_step(&bt_gest, func_down, play_held);
-#ifndef CONFIG_FELDD_BT_LINK_HID
-        /* PHASE-1 DEAD-BAND FIX: with no HID there are no bonds to forget, so an over-long (>= ~2.4 s)
-         * •• + play hold returns BT_GESTURE_FORGET — which Phase 1 would otherwise DROP, giving no
-         * toggle and no LED feedback (a UX dead band). Remap it to a plain TOGGLE so a long hold still
-         * switches BT power. Phase 2 (CONFIG_FELDD_BT_LINK_HID, Task 12A) compiles this out and wires
-         * the real fill-to-confirm forget instead. */
-        if (bt_ev == BT_GESTURE_FORGET) { bt_ev = BT_GESTURE_TOGGLE; }
-#endif
-#ifdef CONFIG_FELDD_BT_LINK_HID
-        /* Task 12A (a): while •• + play is held, show the progressive L->R fill-to-confirm. The LED
-         * player below reads bt_gesture_fill() each tick (BT_LED_FORGET_FILL is progress-, not time-
-         * driven), so the fill tracks the hold and doubles as the abort cue: release before full = the
-         * SHORT toggle (BT_GESTURE_TOGGLE, handled just below), hold to full = FORGET (handled after). */
-        if (bt_gesture_active(&bt_gest) && bt_anim_pat != BT_LED_FORGET_DONE) {
-            bt_anim_pat = BT_LED_FORGET_FILL; bt_anim_tick = 0;
-        } else if (bt_anim_pat == BT_LED_FORGET_FILL && !bt_gesture_active(&bt_gest)) {
-            bt_anim_pat = BT_LED_NONE;   /* released before full: fill ends; the toggle below plays */
-        }
-#endif
-        if (bt_ev == BT_GESTURE_TOGGLE) {
+        if (bt_gesture_step(&bt_gest, func_down, play_held)) {
             if (!bt_link_bt_is_on()) {
-                /* off->on: cold-boot the module + await READY. NOTE: bt_link_bt_on() BLOCKS the control
-                 * loop up to ~1.5 s (WDT-fed poll for READY), so buttons/LEDs freeze for that window.
-                 * Acceptable — this is a deliberate user gesture, and the momentary ON LED sweep queued
-                 * below plays immediately after to confirm the power-on. */
-                int rc = bt_link_bt_on();
-                bt_anim_pat = (rc == 0) ? BT_LED_ON : BT_LED_UNAVAIL;   /* came up vs booted-silent */
+                bt_link_bt_on();
+                bt_anim_pat = BT_LED_NONE;  /* poll reports READY or timeout */
             } else {
                 bt_link_bt_off();                               /* on->off: hold module in reset */
                 bt_anim_pat = BT_LED_OFF;
@@ -1035,16 +999,6 @@ int main(void)
             bt_anim_tick = 0;
             bt_midi_ready_was = 0;                              /* re-arm the connected edge */
         }
-#ifdef CONFIG_FELDD_BT_LINK_HID
-        /* Task 12A (b): full-hold forget commit. In Phase-1 builds BT_GESTURE_FORGET was remapped to
-         * TOGGLE above (the #ifndef CONFIG_FELDD_BT_LINK_HID block) so it never reaches here; only the
-         * HID build, where bonds actually exist, forgets for real. The remap and this branch are
-         * mutually exclusive by construction. */
-        else if (bt_ev == BT_GESTURE_FORGET) {
-            bt_link_clear_bonds();                             /* FELDD_CMD_CLEAR_BONDS -> module forget + re-adv */
-            bt_anim_pat = BT_LED_FORGET_DONE; bt_anim_tick = 0;   /* 3x blink commit (front-row on/off only) */
-        }
-#endif
 #endif
         /* Device mode for THIS tick's routing + the mode-LED render below. Read the
          * RAM hot copy once; a flip in this scan updates it locally so the same-tick
@@ -1072,8 +1026,8 @@ int main(void)
              * unused bit 0 (combo_dispatch only ever touches idx 1..8): a PLAY press while
              * •• is the Fn modifier (func_down) is consumed and voids the •• power-off
              * hold (reset_hold), and the matching release is swallowed off the latch on
-             * either crossing order. The BT action itself (toggle vs forget, short vs
-             * long) is classified by bt_gesture_step() above; this arm only suppresses
+             * either crossing order. The toggle is handled by bt_gesture_step()
+             * above; this arm only suppresses
              * PLAY's shift-emit + the power-off, replacing the retired func_combo /
              * play_combo_consumed freeze that once guarded the deleted PLAY peek FSM. A
              * plain PLAY (•• not down) is NOT consumed here — it falls through to the
@@ -1129,7 +1083,6 @@ int main(void)
                             faders_rearm();
                             for (int fi = 0; fi < NUM_FADERS; fi++) {
                                 g_takeover[fi].pending = 0;
-                                g_takeover_arm[fi] = 0;
                                 layer_takeover_clear_fader(&g_layer_takeover, fi);
                             }
                             /* Clock: the mode flip moved to the OTHER bank's profile
@@ -1160,18 +1113,14 @@ int main(void)
                         gesture_set_layer(&shift_gesture,
                             gesture_layer_step(gesture_layer(&shift_gesture), +1));
                         chord_flush_all();
-                        for (int fi = 0; fi < NUM_FADERS; fi++) {
-                            g_takeover_arm[fi] = 1;
-                        }
+                        faders_rearm();
                         break;
                     case COMBO_LAYER_PREV:
                         /* ••+RWD : previous layer (relative -1, wrap at 8). */
                         gesture_set_layer(&shift_gesture,
                             gesture_layer_step(gesture_layer(&shift_gesture), -1));
                         chord_flush_all();
-                        for (int fi = 0; fi < NUM_FADERS; fi++) {
-                            g_takeover_arm[fi] = 1;
-                        }
+                        faders_rearm();
                         break;
                     case COMBO_BRIGHTNESS: {
                         /* Feature B (0.23): ••+T2 toggles the persisted LED brightness
@@ -1409,21 +1358,19 @@ int main(void)
             if (ready && !bt_midi_ready_was && bt_anim_pat == BT_LED_NONE) {
                 bt_anim_pat = BT_LED_CONNECTED; bt_anim_tick = 0;
             }
-            bt_midi_ready_was = ready;
+            if (!ready || bt_anim_pat == BT_LED_CONNECTED) bt_midi_ready_was = ready;
         }
         /* Momentary player: while active it OWNS the 4 FRONT track LEDs (idx 0-3) ONLY, overriding
          * this tick's normal track render, then hands back (design: momentary). FRONT-ROW ON/OFF
          * ONLY — it deliberately does NOT call led_set_brightness(): that control is GLOBAL (led.h,
          * all 8 LEDs), so modulating it here would momentarily disturb the side/play LEDs (idx 4-7),
          * which are meaningful (project_feldd_led_status_language). The frame's on/off bits render at
-         * the ambient global brightness; the brightness bt_led returns is advisory and intentionally
-         * NOT applied. (Runs BEFORE the host-LED console override below, which stays the highest-
+         * the ambient global brightness. (Runs BEFORE the host-LED console override below, which stays the highest-
          * priority writer when a host owns the LEDs.) */
         if (bt_anim_pat != BT_LED_NONE) {
-            uint8_t f[4];
-            (void)bt_led_pattern_frame(bt_anim_pat, bt_anim_tick, bt_gesture_fill(&bt_gest), f);
-            for (int i = 0; i < 4; i++) { led_idx(i, f[i]); }   /* FRONT row only; side row untouched */
-            if (++bt_anim_tick >= bt_led_pattern_len(bt_anim_pat)) {
+            uint8_t mask = bt_led_mask(bt_anim_pat, bt_anim_tick);
+            for (int i = 0; i < 4; i++) { led_idx(i, (mask >> i) & 1); }
+            if (++bt_anim_tick >= BT_LED_TICKS) {
                 bt_anim_pat = BT_LED_NONE;                      /* next tick normal render resumes */
             }
         }
@@ -1460,6 +1407,10 @@ int main(void)
          * new 0/1/2 class collapses to loaded/idle exactly as before. */
         fader_settle = fader_settle_step(rail_loaded != 0, fader_rail_prev != 0, fader_settle);
         fader_rail_prev = rail_loaded;
+        /* The combo can change layers after layer_now was sampled. Wait for
+         * the rocker to release and the shared supply to settle before arming. */
+        if (g_combo.latched & ((1u << 7) | (1u << 8))) fader_settle = FADER_SETTLE_TICKS;
+        layer_now = gesture_layer(&shift_gesture);
         if (fader_settle == 0) {
             for (int idx = 0; idx < NUM_FADERS; idx++) {
                 int raw = controls_read_raw(2 + idx);
@@ -1470,29 +1421,10 @@ int main(void)
                  * (proportional to position + the button's rail class) so a button press
                  * never dips the CC, while fine 1-CC moves still track (petercolombo). */
                 uint16_t raw_c = fader_rail_compensate((uint16_t)raw, rail_loaded);
-                uint8_t phys_cc = fader_raw_to_cc(raw_c);
-
-                /* Soft-takeover: a pending arm from a shift toggle sets up the
-                 * catch against the new bank's last value (or seeds if this bank
-                 * was never sent in this profile). initialized=0 forces a clean
-                 * re-emit the moment the catch releases. */
-                if (g_takeover_arm[idx]) {
-                    g_takeover_arm[idx] = 0;
-                    if (layer_takeover_valid(&g_layer_takeover, idx, layer_now)) {
-                        takeover_arm(&g_takeover[idx], phys_cc,
-                                     layer_takeover_last(&g_layer_takeover, idx, layer_now));
-                    } else {
-                        g_takeover[idx].pending = 0;   /* seed: nothing to catch */
-                    }
-                    g_fader[idx].initialized = 0;
-                }
-                /* While catching, suppress emits until the fader crosses the held
-                 * value; the host keeps showing that value, so no jump. */
-                if (!takeover_step(&g_takeover[idx], phys_cc)) {
-                    continue;
-                }
-
-                int cc = fader_update_rail(&g_fader[idx], raw_c, rail_loaded);
+                int target = layer_takeover_valid(&g_layer_takeover, idx, layer_now)
+                    ? layer_takeover_last(&g_layer_takeover, idx, layer_now) : -1;
+                int cc = fader_update_bank(&g_fader[idx], &g_takeover[idx], raw_c,
+                                           rail_loaded, target);
                 if (cc >= 0) {
                     /* BPM fader: when the active profile's clock is on and this is its
                      * assigned BPM fader, the fader sets the TEMPO instead of sending

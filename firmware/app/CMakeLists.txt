@@ -40,10 +40,8 @@ target_sources_ifdef(CONFIG_FELDD_BT_PROBE app PRIVATE src/bt_probe.c src/wiced_
 target_sources_ifdef(CONFIG_FELDD_BT_DOWNLOAD app PRIVATE src/bt_download.c)
 # Runtime BLE link driver (dev build; CONFIG_FELDD_BT_LINK). Mirrors MIDI-out (and,
 # with FELDD_BT_LINK_HID, the USB-HID keyboard) to the CYW20706 over the WICED-HCI
-# UART. Reuses the wiced_hci codec + the pure bt_link_core encode/gating/drop logic,
-# and pulls in the •• + play gesture FSM (bt_gesture.c) + LED vocabulary (bt_led.c)
-# that main.c drives on this build. Mutually exclusive with the probe/download builds.
-target_sources_ifdef(CONFIG_FELDD_BT_LINK app PRIVATE src/bt_link.c src/bt_link_core.c src/wiced_hci.c src/bt_gesture.c src/bt_led.c)
+# UART. Runtime only; no radio provisioning or bond management.
+target_sources_ifdef(CONFIG_FELDD_BT_LINK app PRIVATE src/bt_link.c src/bt_link_core.c src/bt_gesture.c src/bt_led.c)
 # Q5 community radio provisioning (dev/canary build; CONFIG_FELDD_BT_PROVISION, depends on
 # FELDD_BT_LINK && !FELDD_BT_DOWNLOAD). bt_provision.c adds the read-only SS probe AND the
 # gate-gated DS-only flasher (template gate bt_provision_gate.c); no CHIP_ERASE / SS write.

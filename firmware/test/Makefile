@@ -1,10 +1,11 @@
 SRC=../app/src
 CFLAGS=-Wall -Wextra -I$(SRC)
-# NOTE: the Bluetooth radio subsystem (bt_*, wiced_*, cybt_blobs) is not in this
-# open repo (see the root README "What's not here"), so its host tests are omitted too.
 TESTS=test_control_logic test_mapping test_profile test_protocol test_buttons test_config_cdc test_gesture test_midi1_codec test_transport test_mode test_lib_header test_lib_bank test_dial test_led_dial test_side_led test_layer_bank test_kbd_hid test_chord_engine test_chord6 test_led_override test_nvs_erase test_btn_toggle test_cc_value test_panic test_clockgen test_clock_ctl test_clock_cfg test_usb_rt_parse test_midi_rt_ring
+TESTS+=test_bt_link
 test: $(TESTS)
 	@for t in $(TESTS); do echo "== $$t =="; ./$$t || exit 1; done
+test_bt_link: test_bt_link.c $(SRC)/bt_link_core.c $(SRC)/bt_link_core.h $(SRC)/bt_gesture.c $(SRC)/bt_gesture.h $(SRC)/bt_led.c $(SRC)/bt_led.h
+	$(CC) $(CFLAGS) -o $@ test_bt_link.c $(SRC)/bt_link_core.c $(SRC)/bt_gesture.c $(SRC)/bt_led.c
 test_control_logic: test_control_logic.c $(SRC)/control_logic.c $(SRC)/control_logic.h
 	$(CC) $(CFLAGS) -o $@ test_control_logic.c $(SRC)/control_logic.c
 test_mapping: test_mapping.c $(SRC)/mapping.c $(SRC)/mapping.h $(SRC)/profile.h $(SRC)/chord6.c $(SRC)/chord6.h $(SRC)/cc_value.c $(SRC)/cc_value.h
