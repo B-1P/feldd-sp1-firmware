@@ -119,11 +119,15 @@ bool bt_queue_midi(struct bt_core *c, const struct midi_msg *m)
     return enqueue(c, MIDI, bytes, m->len);
 }
 
-bool bt_queue_hid(struct bt_core *c, const uint8_t report[8])
+bool bt_hid_ready(const struct bt_core *c)
 {
     /* Encryption is enforced by the module before HOGP notification. */
-    return c->ready && (c->flags & (CONNECTED | HID_NOTIFY)) == (CONNECTED | HID_NOTIFY)
-           && enqueue(c, HID, report, 8);
+    return c->ready && (c->flags & (CONNECTED | HID_NOTIFY)) == (CONNECTED | HID_NOTIFY);
+}
+
+bool bt_queue_hid(struct bt_core *c, const uint8_t report[8])
+{
+    return bt_hid_ready(c) && enqueue(c, HID, report, 8);
 }
 
 bool bt_queue_ping(struct bt_core *c)

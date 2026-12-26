@@ -48,6 +48,7 @@
 #include "usbdev.h"
 #include "usb_hid.h"
 #include "kbd_hid.h"
+#include <string.h>
 #include "librarian.h"
 #include "lib_bank.h"
 #include "config_cdc.h"
@@ -195,6 +196,35 @@ static struct layer_takeover g_layer_takeover;     /* v5: per-fader, per-LAYER p
  * the slot. Cleared (+ an all-zero report sent) whenever we leave Keyboard mode
  * so no key can stick across a mode flip. */
 static struct kbd_state g_kbd;
+
+static enum mac_layout mac_layout_for(int mode, int layer)
+{
+    if (mode != MODE_KEYBOARD) return MAC_NONE;
+    const char *name = (const char *)librarian_active()->name;
+    if (librarian_active_index() == 2 && layer == 0 && !strncmp(name, "Mac ChatGPT", 16))
+        return MAC_CHAT;
+    if (librarian_active_index() == 3 && layer <= 1 && !strncmp(name, "Mac Claude AI", 16))
+        return layer ? MAC_DESKTOP : MAC_CLI;
+    return MAC_NONE;
+}
+
+static int mac_send(enum mac_route route, const uint8_t *report)
+{
+    if (route == MAC_USB) return usb_hid_send_report(report);
+#ifdef CONFIG_FELDD_BT_LINK_HID
+    if (route == MAC_BLE) return bt_link_send_hid(report);
+#endif
+    return 0;
+}
+
+static int keyboard_tap(enum mac_route route, uint8_t modifiers, uint8_t key)
+{
+    if (route == MAC_USB) return usb_hid_send_key(modifiers, key);
+#ifdef CONFIG_FELDD_BT_LINK_HID
+    if (route == MAC_BLE) return bt_link_tap_key(modifiers, key);
+#endif
+    return 0;
+}
 
 /* Rebuild the boot-keyboard report from the held set and send it (no
  * auto-release). Called after every keyboard-button edge so the host always sees
@@ -791,6 +821,10 @@ int main(void)
      * (stuck, noisy, or brownout-glitched); without this guard that would count
      * straight toward the ~5 s power-off and kill the boot. */
     int func_armed = 0;
+    struct kbd_tap enter_tap = {0};
+    struct mac_keys mac = {0};
+    struct app_switch apps = {0};
+    struct kbd_faders sliders = {0};
 #ifdef CONFIG_FELDD_BT_LINK
     bt_gesture_t bt_gest = {0};
     int  bt_anim_pat       = BT_LED_NONE;  /* active momentary BT LED pattern */
@@ -1012,6 +1046,23 @@ int main(void)
          * PLAY-sagged rail value on every PLAY press/release edge (petercolombo fader
          * jitter, 2026-07-12). The side-row LED still FOLLOWS layer_now (0.22 Feature 2). */
         int layer_now = gesture_layer(&shift_gesture);
+        enum mac_layout layout = mac_layout_for(mode_now, layer_now);
+        if (layout != mac.layout && kbd_state_any_held(&g_kbd)) {
+            kbd_state_reset(&g_kbd);
+            kbd_send_held();
+        }
+
+        enum mac_route route = usb_hid_active() ? MAC_USB : MAC_OFF;
+#ifdef CONFIG_FELDD_BT_LINK_HID
+        if (!route && bt_link_hid_ready()) route = MAC_BLE;
+#endif
+        /* A bare tap confirms in every keyboard layer, never during a macro. */
+        int can_enter = func_armed && mode_now == MODE_KEYBOARD &&
+            !mac.model && !mac.session && !mac.clear && !apps.active &&
+            !ne && !buttons_rail_loaded() && !g_combo.latched && !kbd_state_any_held(&g_kbd);
+        if (kbd_enter_step(&enter_tap, k_uptime_get_32(), func_low, can_enter)) {
+            keyboard_tap(route, 0, 0x28);
+        }
 
         for (int i = 0; i < ne; i++) {
             uint8_t idx = evt[i].idx;
@@ -1158,7 +1209,9 @@ int main(void)
              * consume above, so ••+<button> combos are untouched. The button is
              * SWALLOWED (tempo only, no MIDI) - it is a tap pad on this profile. Feed
              * clock_tap_bpm a ms-resolution timestamp (ample for human tapping). */
-            if (clock_router_enabled() && (int)clock_router_tap_button() == idx) {
+            int switch_key = mode_now == MODE_KEYBOARD &&
+                (idx == COMBO_BTN_T4 || apps.active || g_kbd.held[COMBO_BTN_T4]);
+            if (!switch_key && clock_router_enabled() && (int)clock_router_tap_button() == idx) {
                 if (pressed) {
                     uint16_t bpm = clock_tap_bpm(&g_clock_tap,
                                         (uint32_t)(k_uptime_get() * 1000));
@@ -1181,10 +1234,17 @@ int main(void)
              * so a springback can't strand it). MIDI routes through the stateful
              * dispatcher; the emit layer is LATCHED at PRESS and reused on RELEASE
              * (stuck-note-across-springback, spec (h)2) so a NOTE pressed on shift-L2
-             * releases its Note-Off on L2 even after PLAY springs back. Faders are
-             * ALWAYS MIDI (handled below on layer_now). */
+             * releases its Note-Off on L2 even after PLAY springs back. */
             if (mode_now == MODE_KEYBOARD) {
-                if (pressed) {
+                if (switch_key) {
+                    if (idx == COMBO_BTN_T4 && pressed && kbd_state_any_held(&g_kbd)) {
+                        kbd_state_reset(&g_kbd);
+                        kbd_send_held();
+                    }
+                    /* Do not latch the profile's old T4 or rocker actions. */
+                    if (pressed) kbd_state_press(&g_kbd, idx, 0, 0);
+                    else kbd_state_release(&g_kbd, idx);
+                } else if (pressed) {
                     const struct profile *p = librarian_active();
                     g_btn_press_layer[idx] = (uint8_t)layer_now;
                     kbd_state_press(&g_kbd, idx,
@@ -1193,7 +1253,7 @@ int main(void)
                 } else {
                     kbd_state_release(&g_kbd, idx);
                 }
-                kbd_send_held();
+                if (!layout && !switch_key) kbd_send_held();
             } else {
                 int emit_layer = layer_now;
                 if (pressed) {
@@ -1204,6 +1264,20 @@ int main(void)
                 (void)route_midi_button(idx, pressed, emit_layer);
             }
             config_cdc_monitor_button(idx, pressed);   /* mon frame */
+        }
+
+        int switching = apps.active || g_kbd.held[COMBO_BTN_T4];
+        if (layout || mac.layout || switching) {
+            if (layout || mac.layout) {
+                mac_keys_step(&mac, &g_kbd, layout, route, k_uptime_get_32(),
+                              switching || func_low || g_combo.latched ||
+                              (mac.model && buttons_rail_loaded()), mac_send);
+            }
+            if (switching) {
+                app_switch_step(&apps, &g_kbd, librarian_active_index(), route,
+                                mode_now != MODE_KEYBOARD || func_low || g_combo.latched,
+                                mac_send);
+            }
         }
 
         /* Track1+4 held the full ~1.2 s -> reset into the bootloader for DFU. */
@@ -1271,7 +1345,7 @@ int main(void)
             int trk_held = buttons_track_committed();        /* 1..4 = a Track, else none */
             int pressed_idx = (trk_held >= 1 && trk_held <= 4) ? (trk_held - 1) : -1;
             for (int i = 0; i < 4; i++) {
-                int on = (i == pressed_idx);                 /* plain: only the pressed LED */
+                int on = (i == pressed_idx) || (i == 3 && apps.modifier);
                 if (on) {
                     led_pin(track_leds[i], true);
                 } else {
@@ -1411,6 +1485,13 @@ int main(void)
          * the rocker to release and the shared supply to settle before arming. */
         if (g_combo.latched & ((1u << 7) | (1u << 8))) fader_settle = FADER_SETTLE_TICKS;
         layer_now = gesture_layer(&shift_gesture);
+        int keyboard = mode_now == MODE_KEYBOARD;
+        unsigned profile = librarian_active_index();
+        if (!keyboard || !route || sliders.route != route || sliders.profile != profile ||
+            sliders.switching != apps.active || func_low || g_combo.latched) {
+            sliders = (struct kbd_faders){.route = keyboard ? route : MAC_OFF,
+                .profile = profile, .switching = apps.active};
+        }
         if (fader_settle == 0) {
             for (int idx = 0; idx < NUM_FADERS; idx++) {
                 int raw = controls_read_raw(2 + idx);
@@ -1421,6 +1502,12 @@ int main(void)
                  * (proportional to position + the button's rail class) so a button press
                  * never dips the CC, while fine 1-CC moves still track (petercolombo). */
                 uint16_t raw_c = fader_rail_compensate((uint16_t)raw, rail_loaded);
+                if (keyboard) {
+                    if (route && !func_low && !g_combo.latched) {
+                        kbd_fader_sample(&sliders, &apps, idx, fader_raw_to_cc(raw_c));
+                    }
+                    continue;
+                }
                 int target = layer_takeover_valid(&g_layer_takeover, idx, layer_now)
                     ? layer_takeover_last(&g_layer_takeover, idx, layer_now) : -1;
                 int cc = fader_update_bank(&g_fader[idx], &g_takeover[idx], raw_c,
@@ -1449,6 +1536,17 @@ int main(void)
                     }
                 }
             }
+        }
+
+        /* A fader tap ends with all keys up, so don't interrupt a held
+         * key, app switch, or an in-progress command with its release. */
+        if (keyboard && route && !apps.active && !mac.model && !mac.clear &&
+            !mac.session && !mac.last[2] && !mac.last[0] && !kbd_state_any_held(&g_kbd) &&
+            !rail_loaded && !func_low && !enter_tap.pending) {
+            struct kbd_faders next = sliders;
+            uint8_t modifiers;
+            int key = kbd_fader_next(&next, k_uptime_get_32(), &modifiers);
+            if (key && keyboard_tap(route, modifiers, key)) sliders = next;
         }
 
         /* (0.9.1 LED redesign: the side row shows the LAYER permanently (one LED at

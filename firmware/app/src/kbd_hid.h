@@ -59,4 +59,49 @@ void kbd_build_report(const struct kbd_state *s, uint8_t out[KBD_REPORT_LEN]);
 /* Convenience: true if no button is held (report would be all-zero). */
 int kbd_state_any_held(const struct kbd_state *s);
 
+struct kbd_tap {
+    uint32_t since;
+    uint8_t down, blocked, pending;
+};
+int kbd_enter_step(struct kbd_tap *s, uint32_t now, int down, int eligible);
+
+enum mac_layout { MAC_NONE, MAC_CHAT, MAC_CLI, MAC_DESKTOP };
+enum mac_route { MAC_OFF, MAC_USB, MAC_BLE };
+struct mac_keys {
+    enum mac_layout layout;
+    enum mac_route route;
+    uint32_t since;
+    uint8_t clear, model, session, rocker, blocked;
+    uint8_t last[KBD_REPORT_LEN];
+};
+typedef int (*mac_send_fn)(enum mac_route, const uint8_t *);
+struct arrow_queue {
+    uint32_t bits;
+    uint8_t count;
+};
+struct app_switch {
+    enum mac_route route;
+    uint8_t active, blocked, modifier, key, down, profile;
+    struct arrow_queue arrows;
+};
+void app_switch_step(struct app_switch *s, const struct kbd_state *keys,
+                     unsigned profile_index, enum mac_route route,
+                     int cancel, mac_send_fn send);
+
+struct kbd_faders {
+    enum mac_route route;
+    uint8_t armed, switching, profile, next;
+    int16_t anchor[4];
+    int8_t levels[2];
+    uint32_t last_tap;
+    struct arrow_queue arrows;
+};
+void kbd_fader_sample(struct kbd_faders *f, struct app_switch *app,
+                      unsigned idx, uint8_t cc);
+int kbd_fader_next(struct kbd_faders *f, uint32_t now, uint8_t *modifiers);
+
+void mac_keys_step(struct mac_keys *s, const struct kbd_state *keys,
+                   enum mac_layout layout, enum mac_route route,
+                   uint32_t now, int cancel, mac_send_fn send);
+
 #endif

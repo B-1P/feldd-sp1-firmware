@@ -124,10 +124,33 @@ void bt_link_send_midi(const struct midi_msg *m)
 }
 
 #ifdef CONFIG_FELDD_BT_LINK_HID
-void bt_link_send_hid(const uint8_t report[8])
+bool bt_link_tap_key(uint8_t modifiers, uint8_t usage)
 {
     unsigned key = irq_lock();
-    if (boot.phase == BT_ONLINE && bt_queue_hid(&link, report)) uart_irq_tx_enable(uart);
+    bool sent = boot.phase == BT_ONLINE && link.count <= BT_QUEUE_SIZE - 2 &&
+        bt_queue_hid(&link, (uint8_t[8]){modifiers, 0, usage});
+    if (sent) {
+        bt_queue_hid(&link, (uint8_t[8]){0});
+        uart_irq_tx_enable(uart);
+    }
     irq_unlock(key);
+    return sent;
+}
+
+bool bt_link_hid_ready(void)
+{
+    unsigned key = irq_lock();
+    bool ready = boot.phase == BT_ONLINE && bt_hid_ready(&link);
+    irq_unlock(key);
+    return ready;
+}
+
+bool bt_link_send_hid(const uint8_t report[8])
+{
+    unsigned key = irq_lock();
+    bool sent = boot.phase == BT_ONLINE && bt_queue_hid(&link, report);
+    if (sent) uart_irq_tx_enable(uart);
+    irq_unlock(key);
+    return sent;
 }
 #endif

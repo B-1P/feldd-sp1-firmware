@@ -35,6 +35,7 @@ struct bt_core {
 
 void bt_receive(struct bt_core *c, uint8_t byte, uint32_t now_ms);
 bool bt_midi_ready(const struct bt_core *c);
+bool bt_hid_ready(const struct bt_core *c);
 bool bt_queue_midi(struct bt_core *c, const struct midi_msg *m);
 bool bt_queue_hid(struct bt_core *c, const uint8_t report[8]);
 bool bt_queue_ping(struct bt_core *c);

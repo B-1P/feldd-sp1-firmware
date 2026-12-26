@@ -183,10 +183,15 @@ int feldd_usb_hid_init(void)
 	return 0;
 }
 
-void usb_hid_send_key(uint8_t modifiers, uint8_t keycode)
+int usb_hid_active(void)
+{
+	return hid_enabled;
+}
+
+int usb_hid_send_key(uint8_t modifiers, uint8_t keycode)
 {
 	if (!hid_enabled) {
-		return;   /* no host bound the interface — drop, never block */
+		return 0;   /* no host bound the interface — drop, never block */
 	}
 
 	uint8_t press[KB_REPORT_COUNT] = {0};
@@ -198,17 +203,18 @@ void usb_hid_send_key(uint8_t modifiers, uint8_t keycode)
 	 * keypress rather than send a press with no release (= a stuck key). The
 	 * control loop never blocks; the work drains the ring on the system workqueue. */
 	if (ring_buf_space_get(&hid_ring) < 2 * KB_REPORT_COUNT) {
-		return;
+		return 0;
 	}
 	ring_buf_put(&hid_ring, press, KB_REPORT_COUNT);
 	ring_buf_put(&hid_ring, release, KB_REPORT_COUNT);
 	k_work_submit(&hid_tx_work);
+	return 1;
 }
 
-void usb_hid_send_report(const uint8_t *report)
+int usb_hid_send_report(const uint8_t *report)
 {
 	if (!hid_enabled || report == NULL) {
-		return;   /* no host bound the interface — drop, never block */
+		return 0;   /* no host bound the interface — drop, never block */
 	}
 
 	/* One full report (no auto-release): the report itself carries the held
@@ -217,8 +223,9 @@ void usb_hid_send_report(const uint8_t *report)
 	 * release), so the held state is fully caller-owned. Drop if the ring can't
 	 * take a whole report rather than send a partial one. */
 	if (ring_buf_space_get(&hid_ring) < KB_REPORT_COUNT) {
-		return;
+		return 0;
 	}
 	ring_buf_put(&hid_ring, report, KB_REPORT_COUNT);
 	k_work_submit(&hid_tx_work);
+	return 1;
 }

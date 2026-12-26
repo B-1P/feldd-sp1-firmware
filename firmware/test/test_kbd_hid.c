@@ -216,8 +216,251 @@ static void t_release_unpressed_is_noop(void)
     assert(r[2] == K_A);        /* A unaffected, no stuck/dropped key */
 }
 
+static uint8_t events[32][8];
+static int count, fail;
+
+static int capture(enum mac_route route, const uint8_t *report)
+{
+    assert(route == MAC_BLE);
+    if (fail) return 0;
+    assert(count < 32);
+    memcpy(events[count++], report, 8);
+    return 1;
+}
+
+static void t_app_switch(void)
+{
+    for (unsigned profile = 0; profile < 8; ++profile) {
+        struct app_switch app = {0};
+        struct kbd_state k = {0};
+        int mod = profile == 2 || profile == 3 ? 8 : 4;
+        count = fail = 0;
+        kbd_state_press(&k, 4, 0, 40);
+        for (int tick = 0; tick < 100; tick++)
+            app_switch_step(&app, &k, profile, MAC_BLE, 0, capture);
+        assert(count == 2 && events[0][0] == mod && events[0][2] == 43);
+        assert(events[1][0] == mod && events[1][2] == 0);
+        kbd_state_release(&k, 4);
+        app_switch_step(&app, &k, profile, MAC_BLE, 0, capture);
+        assert(app.active && count == 2);
+        for (int i = 5; i <= 8; i++) {
+            kbd_state_press(&k, i, 0, 82);
+            app_switch_step(&app, &k, profile, MAC_BLE, 0, capture);
+            assert(events[count-1][0] == mod && events[count-1][2] == (i % 2 ? 79 : 80));
+            if (i == 8) break;
+            kbd_state_release(&k, i);
+            app_switch_step(&app, &k, profile, MAC_BLE, 0, capture);
+            assert(events[count-1][0] == mod && !events[count-1][2]);
+        }
+        kbd_state_press(&k, 4, 0, 40);
+        app_switch_step(&app, &k, profile, MAC_BLE, 0, capture);
+        assert(!events[count-1][0] && !events[count-1][2]);
+        kbd_state_release(&k, 4);
+        app_switch_step(&app, &k, profile, MAC_BLE, 0, capture);
+        assert(!app.active && !events[count-1][0] && !events[count-1][2]);
+    }
+}
+
+static void t_switch_faders(void)
+{
+    struct kbd_state k = {0};
+    struct app_switch app = {0};
+    struct kbd_faders f = {0};
+    count = fail = 0;
+    kbd_fader_sample(&f, &app, 0, 127);
+    assert(!app.arrows.count);
+    kbd_state_press(&k, 4, 0, 0);
+    app_switch_step(&app, &k, 0, MAC_BLE, 0, capture);
+    kbd_state_release(&k, 4);
+    app_switch_step(&app, &k, 0, MAC_BLE, 0, capture);
+    kbd_fader_sample(&f, &app, 1, 0);
+    kbd_fader_sample(&f, &app, 0, 115);
+    assert(!app.arrows.count);
+    kbd_fader_sample(&f, &app, 0, 0);
+    kbd_fader_sample(&f, &app, 1, 26);
+    kbd_fader_sample(&f, &app, 1, 12);
+    kbd_fader_sample(&f, &app, 0, 13);
+    assert(app.arrows.count == 14);
+    for (int i = 0; i < 14; ++i) {
+        app_switch_step(&app, &k, 0, MAC_BLE, 0, capture);
+        assert(events[count-1][0] == 4);
+        assert(events[count-1][2] == (i >= 10 && i <= 12 ? 79 : 80));
+        app_switch_step(&app, &k, 0, MAC_BLE, 0, capture);
+        assert(events[count-1][0] == 4 && !events[count-1][2]);
+    }
+    assert(!app.arrows.count && !f.arrows.count);
+}
+
+static void t_plain_faders(void)
+{
+    struct app_switch app = {0};
+    for (int p = 0; p < 8; ++p) {
+        struct kbd_faders f = {.profile = p};
+        uint8_t mods = 7;
+        kbd_fader_sample(&f, &app, 0, 0);
+        kbd_fader_sample(&f, &app, 1, 127);
+        kbd_fader_sample(&f, &app, 0, 12);
+        assert(!kbd_fader_next(&f, 24, &mods));
+        kbd_fader_sample(&f, &app, 0, 127);
+        kbd_fader_sample(&f, &app, 1, 0);
+        kbd_fader_sample(&f, &app, 0, 114);
+        kbd_fader_sample(&f, &app, 1, 13);
+        assert(!app.arrows.count);
+        for (int i = 0; i < 22; ++i) {
+            int right = (i >= 10 && i < 20) || i == 21;
+            assert(kbd_fader_next(&f, f.last_tap + 24, &mods) == (right ? 79 : 80));
+            assert(!mods && !kbd_fader_next(&f, f.last_tap + 8, &mods));
+        }
+        assert(!kbd_fader_next(&f, f.last_tap + 24, &mods));
+    }
+}
+
+static void t_level_faders(void)
+{
+    struct app_switch app = {0};
+    uint8_t mods = 0;
+    for (int p = 0; p < 8; ++p) {
+        struct kbd_faders f = {.profile = p};
+        int mac = p == 2 || p == 3;
+        for (int idx = 2; idx <= 3; ++idx) {
+            int steps = mac ? 16 : idx == 2 ? 20 : 50;
+            int key = idx == 2 ? 58 : 65;
+            kbd_fader_sample(&f, &app, idx, 0);
+            kbd_fader_sample(&f, &app, idx, 1);
+            assert(!kbd_fader_next(&f, 100, &mods));
+            for (int up = 1; up >= 0; --up) {
+                kbd_fader_sample(&f, &app, idx, up ? 127 : 0);
+                for (int i = 0; i < steps; ++i) {
+                    assert(kbd_fader_next(&f, f.last_tap + 24, &mods) == key + up);
+                    assert(mods == 7);
+                    assert(!kbd_fader_next(&f, f.last_tap + 8, &mods));
+                }
+                assert(!kbd_fader_next(&f, f.last_tap + 24, &mods));
+            }
+        }
+    }
+}
+
+static void t_app_cancel(void)
+{
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        struct app_switch app = {0};
+        struct kbd_state k = {0};
+        count = fail = 0;
+        kbd_state_press(&k, 4, 0, 0);
+        app_switch_step(&app, &k, 1, MAC_BLE, scenario == 0, capture);
+        fail = scenario == 3;
+        app_switch_step(&app, &k, 1, scenario == 2 ? MAC_USB : MAC_BLE, 1, capture);
+        fail = 0;
+        app_switch_step(&app, &k, 1, MAC_BLE, 0, capture);
+        kbd_state_release(&k, 4);
+        app_switch_step(&app, &k, 1, MAC_BLE, 0, capture);
+        assert(!app.active && count == (scenario ? 2 : 0));
+        if (scenario) assert(!events[1][0] && !events[1][2]);
+    }
+}
+
+static void t_mac_sessions(void)
+{
+    for (int layout = MAC_CHAT; layout <= MAC_DESKTOP; ++layout) {
+        struct mac_keys m = {0};
+        struct kbd_state k = {0};
+        count = 0;
+        kbd_state_press(&k, 3, 1, 43);
+        mac_keys_step(&m, &k, layout, MAC_BLE, 0, 0, capture);
+        mac_keys_step(&m, &k, layout, MAC_BLE, 8, 0, capture);
+        assert(count == 2 && events[0][0] == 1);
+        assert(events[0][2] == (layout == MAC_CLI ? 81 : 43));
+        assert(events[1][0] == (layout == MAC_DESKTOP) && !events[1][2]);
+        if (layout == MAC_DESKTOP) {
+            for (int i = 5; i <= 8; ++i) {
+                kbd_state_press(&k, i, 0, 82);
+                mac_keys_step(&m, &k, layout, MAC_BLE, 30, 0, capture);
+                assert(events[count-1][0] == (i % 2 ? 1 : 3) && events[count-1][2] == 43);
+                mac_keys_step(&m, &k, layout, MAC_BLE, 38, 0, capture);
+                assert(events[count-1][0] == 1 && events[count-1][2] == 0);
+                if (i < 8) kbd_state_release(&k, i);
+            }
+        }
+        kbd_state_release(&k, 3);
+        mac_keys_step(&m, &k, layout, MAC_BLE, 300, 0, capture);
+        assert(!events[count-1][0] && !events[count-1][2]);
+        kbd_state_reset(&k);
+        mac_keys_step(&m, &k, layout, MAC_BLE, 350, 0, capture);
+        kbd_state_press(&k, 5, 0, 82);
+        mac_keys_step(&m, &k, layout, MAC_BLE, 400, 0, capture);
+        assert(events[count-1][2] == 82);
+    }
+}
+
+static void t_mac_model(void)
+{
+    for (int scenario = 0; scenario < 6; ++scenario) {
+        struct mac_keys m = {0};
+        struct kbd_state k = {0};
+        count = fail = 0;
+        kbd_state_press(&k, 2, 8, 42);
+        mac_keys_step(&m, &k, MAC_CHAT, MAC_BLE, 0, 0, capture);
+        assert(!count);
+        kbd_state_release(&k, 2);
+        mac_keys_step(&m, &k, MAC_CHAT, MAC_BLE, scenario == 1 ? 100 : 700, 0, capture);
+        for (int t = 708; t < 1700; t += 8) {
+            fail = scenario == 2 && t == 796;
+            mac_keys_step(&m, &k, MAC_CHAT, scenario == 3 && t == 796 ? MAC_USB : MAC_BLE,
+                          t, scenario == 4 && t == 796, capture);
+            if (scenario == 5 && t == 796) kbd_state_press(&k, 1, 0, 41);
+        }
+        assert(count >= 2 && !events[count-1][2] && !events[count-1][0]);
+        if (scenario == 0) {
+            const uint8_t command[] = {56,16,18,7,8,15,40};
+            assert(count == 14);
+            for (int i = 0; i < 7; ++i) {
+                assert(events[2*i][2] == command[i] && !events[2*i][0]);
+                assert(!events[2*i+1][2]);
+            }
+        } else if (scenario == 1) {
+            assert(count == 2 && events[0][0] == 8 && events[0][2] == 42);
+        } else {
+            for (int i = 0; i < count; ++i) assert(events[i][2] != 40);
+        }
+    }
+    fail = 0;
+}
+
+static void t_power_tap(void)
+{
+    struct kbd_tap t = {0};
+    assert(!kbd_enter_step(&t, 0, 1, 1));
+    assert(!kbd_enter_step(&t, 80, 0, 1));
+    assert(!kbd_enter_step(&t, 110, 0, 1));
+    assert(kbd_enter_step(&t, 130, 0, 1));
+    assert(!kbd_enter_step(&t, 140, 0, 1));
+    /* Combo released before Fn, a late rocker edge, and boot with Fn down. */
+    for (int i = 0; i < 3; ++i) {
+        assert(!kbd_enter_step(&t, 200, 1, i != 2));
+        assert(!kbd_enter_step(&t, 250, 1, i != 0));
+        assert(!kbd_enter_step(&t, 300, 0, 1));
+        assert(!kbd_enter_step(&t, 320, 0, i != 1));
+        assert(!kbd_enter_step(&t, 360, 0, 1));
+    }
+    assert(!kbd_enter_step(&t, 400, 1, 1));
+    assert(!kbd_enter_step(&t, 900, 0, 1));
+    assert(!kbd_enter_step(&t, 960, 0, 1));
+    assert(!kbd_enter_step(&t, 980, 1, 1));
+    assert(!kbd_enter_step(&t, 990, 0, 1));
+    assert(!kbd_enter_step(&t, 1040, 0, 1));
+}
+
 int main(void)
 {
+    t_power_tap();
+    t_app_switch();
+    t_switch_faders();
+    t_plain_faders();
+    t_level_faders();
+    t_app_cancel();
+    t_mac_sessions();
+    t_mac_model();
     t_hold_across_scans_then_release();
     t_two_held_keys();
     t_modifiers();

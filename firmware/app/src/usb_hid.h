@@ -33,7 +33,8 @@ int feldd_usb_hid_init(void);
  * Non-blocking, best-effort: if the host has not made the HID interface ready
  * (enabled==false) the call is dropped silently, never blocked - same
  * graceful-drop posture as usb_midi1_send(). Safe to call from the control loop. */
-void usb_hid_send_key(uint8_t modifiers, uint8_t keycode);
+int usb_hid_send_key(uint8_t modifiers, uint8_t keycode);
+int usb_hid_active(void);
 
 /* Submit ONE raw 8-byte boot-keyboard report verbatim (no auto-release). This is
  * how a held key stays asserted: main.c builds the report from the currently-held
@@ -44,6 +45,6 @@ void usb_hid_send_key(uint8_t modifiers, uint8_t keycode);
  * report must point to KB_REPORT_COUNT (8) bytes: [mod][reserved][k0..k5].
  * Same non-blocking graceful-drop posture as usb_hid_send_key: dropped silently
  * if the host has not enabled the interface, or if the ring is full. */
-void usb_hid_send_report(const uint8_t *report);
+int usb_hid_send_report(const uint8_t *report);
 
 #endif
